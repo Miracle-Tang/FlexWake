@@ -1,226 +1,208 @@
 import Foundation
-import SwiftUI
-import Combine
+import Observation
 import UserNotifications
 
-// MARK: - 共享工具
+@MainActor
+@Observable
+final class AlarmNotifications: NSObject, UNUserNotificationCenterDelegate {
+    enum Permission {
+        case unknown, notDetermined, denied, quiet, enabled
 
-/// 统一配置的中国时区日历，避免各处重复创建
-func chinaCalendar() -> Calendar {
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-    return cal
-}
-
-// MARK: - HolidayManager
-
-struct HolidayManager {
-    static let shared = HolidayManager()
-
-    private let calendar: Calendar
-    private let holidayDates: Set<String>
-    private let makeupDates: Set<String>
-
-    /// 缓存的 DateFormatter，避免在循环中反复创建
-    private static let keyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    init(calendar: Calendar = Calendar(identifier: .gregorian)) {
-        var cal = calendar
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        self.calendar = cal
-
-        self.holidayDates = Set([
-            "2026-01-01", "2026-01-02", "2026-01-03",
-            "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-21", "2026-02-22",
-            "2026-04-03", "2026-04-04", "2026-04-05",
-            "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
-            "2026-06-19", "2026-06-20", "2026-06-21",
-            "2026-09-27", "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07"
-        ])
-        self.makeupDates = Set([
-            "2026-02-08", "2026-02-15",
-            "2026-04-06",
-            "2026-05-09",
-            "2026-06-14",
-            "2026-09-26",
-            "2026-10-10"
-        ])
-    }
-
-    func checkDayType(date: Date, customDates: [CustomDateItem] = []) -> DayKind {
-        let key = formatKey(date)
-        if let custom = customDates.first(where: { formatKey($0.date) == key }) {
-            return custom.kind == .holiday ? .officialHoliday : .makeupWorkday
-        }
-        if holidayDates.contains(key) { return .officialHoliday }
-        if makeupDates.contains(key) { return .makeupWorkday }
-        let weekday = calendar.component(.weekday, from: date)
-        // 周日(1)和周六(7)均为周末
-        return (weekday == 1 || weekday == 7) ? .normalWeekend : .normalWorkday
-    }
-
-    func nextRingDate(for alarm: AlarmModel, customDates: [CustomDateItem] = []) -> Date? {
-        guard alarm.isEnabled else { return nil }
-        let cal = chinaCalendar()
-        let now = Date()
-        for dayOffset in 0..<45 {
-            guard let candidateDay = cal.date(byAdding: .day, value: dayOffset, to: now) else { continue }
-            guard alarm.shouldRing(on: candidateDay, customDates: customDates) else { continue }
-            var components = cal.dateComponents([.year, .month, .day], from: candidateDay)
-            components.hour = alarm.hour
-            components.minute = alarm.minute
-            guard let candidate = cal.date(from: components), candidate >= now else { continue }
-            return candidate
-        }
-        return nil
-    }
-
-    func dayDescription(for date: Date, customDates: [CustomDateItem] = []) -> String {
-        switch checkDayType(date: date, customDates: customDates) {
-        case .officialHoliday: return "法定放假，不响铃"
-        case .makeupWorkday: return "调休补班，正常响铃"
-        case .normalWorkday: return "常规工作日，正常响铃"
-        case .normalWeekend: return "常规周末，不响铃"
-        }
-    }
-
-    func allPresetRules() -> [HolidayRule] {
-        let holidays = holidayDates.compactMap { Self.keyFormatter.date(from: $0) }.map { HolidayRule(date: $0, kind: .officialHoliday, note: "法定放假") }
-        let makeup = makeupDates.compactMap { Self.keyFormatter.date(from: $0) }.map { HolidayRule(date: $0, kind: .makeupWorkday, note: "调休补班") }
-        return (holidays + makeup).sorted { $0.date < $1.date }
-    }
-
-    private func formatKey(_ date: Date) -> String {
-        Self.keyFormatter.string(from: date)
-    }
-}
-
-// MARK: - CustomDateStore
-
-final class CustomDateStore: ObservableObject {
-    @Published var items: [CustomDateItem] { didSet { save() } }
-
-    private let storageKey = "custom_dates_store_v1"
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
-
-    init() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? decoder.decode([CustomDateItem].self, from: data) {
-            self.items = decoded
-        } else { self.items = [] }
-    }
-
-    func add(date: Date, kind: CustomDateKind) {
-        let normalized = Calendar.current.startOfDay(for: date)
-        guard !items.contains(where: { Calendar.current.isDate($0.date, inSameDayAs: normalized) }) else { return }
-        items.append(CustomDateItem(date: normalized, kind: kind))
-        items.sort { $0.date < $1.date }
-    }
-
-    func remove(at offsets: IndexSet) { items.remove(atOffsets: offsets) }
-
-    private func save() {
-        if let data = try? encoder.encode(items) {
-            UserDefaults.standard.set(data, forKey: storageKey)
-        }
-    }
-}
-
-// MARK: - AlarmStore
-
-final class AlarmStore: ObservableObject {
-    @Published var alarms: [AlarmModel] { didSet { save() } }
-
-    private let storageKey = "alarm_store_v1"
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
-
-    init() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? decoder.decode([AlarmModel].self, from: data) {
-            self.alarms = decoded
-        } else {
-            self.alarms = [AlarmModel(hour: 6, minute: 55, isEnabled: true, repeatMode: .fiveHalfDaysTiaoxiu, title: "起床闹钟")]
-        }
-    }
-
-    func add(_ alarm: AlarmModel) {
-        alarms.append(alarm)
-        alarms.sort { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
-    }
-
-    func delete(at offsets: IndexSet) { alarms.remove(atOffsets: offsets) }
-
-    private func save() {
-        if let data = try? encoder.encode(alarms) {
-            UserDefaults.standard.set(data, forKey: storageKey)
-        }
-    }
-}
-
-// MARK: - NotificationManager
-
-final class NotificationManager {
-    static let shared = NotificationManager()
-
-    /// iOS 单个 App 最多 64 条待触发本地通知，预留 4 条余量
-    private static let maxPendingNotifications = 60
-
-    func requestAuthorization() async -> Bool {
-        do { return try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
-        catch { return false }
-    }
-
-    func refreshSchedules(from alarms: [AlarmModel], customDates: [CustomDateItem]) {
-        let center = UNUserNotificationCenter.current()
-        center.removeAllPendingNotificationRequests()
-
-        // 收集全部待排通知，按触发时间排序后截取前 N 条，防止超出 iOS 64 条上限
-        var allItems: [(fireDate: Date, request: UNNotificationRequest)] = []
-        for alarm in alarms where alarm.isEnabled {
-            allItems.append(contentsOf: buildNotificationItems(for: alarm, customDates: customDates))
-        }
-        allItems.sort { $0.fireDate < $1.fireDate }
-
-        for item in allItems.prefix(Self.maxPendingNotifications) {
-            center.add(item.request) { error in
-                if let error {
-                    print("[FlexWake] 通知排程失败: \(error.localizedDescription)")
-                }
+        var title: String {
+            switch self {
+            case .unknown: "正在读取通知权限"
+            case .notDetermined: "开启闹钟通知"
+            case .denied: "通知权限已关闭"
+            case .quiet: "通知声音或提醒已关闭"
+            case .enabled: "通知已开启"
             }
         }
     }
 
-    private func buildNotificationItems(for alarm: AlarmModel, customDates: [CustomDateItem]) -> [(fireDate: Date, request: UNNotificationRequest)] {
-        let calendar = chinaCalendar()
-        let now = Date()
-        var items: [(fireDate: Date, request: UNNotificationRequest)] = []
+    private(set) var permission: Permission = .unknown
+    private(set) var scheduledCount = 0
+    private(set) var scheduledThrough: Date?
+    private(set) var hasFailures = false
+    private(set) var isRefreshing = false
+    private(set) var scheduledIDs: Set<String> = []
+    private(set) var snoozed: [AlarmOccurrence] = []
 
-        for dayOffset in 0..<45 {
-            guard let targetDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
-            guard alarm.shouldRing(on: targetDate, customDates: customDates) else { continue }
-            var components = calendar.dateComponents([.year, .month, .day], from: targetDate)
-            components.hour = alarm.hour
-            components.minute = alarm.minute
-            guard let fireDate = calendar.date(from: components), fireDate >= now else { continue }
+    @ObservationIgnored private let center = UNUserNotificationCenter.current()
+    @ObservationIgnored private let store: AlarmStore
+    @ObservationIgnored private var needsRefresh = false
+    @ObservationIgnored private var pendingSnoozes: [UNNotificationRequest] = []
+    private static let snoozeAction = "FLEXWAKE_SNOOZE"
+    private static let alarmCategory = "FLEXWAKE_ALARM"
 
-            let content = UNMutableNotificationContent()
-            content.title = alarm.title
-            content.body = alarm.reason(on: targetDate, customDates: customDates)
-            content.sound = UNNotificationSound(named: UNNotificationSoundName(rawValue: "alarm_ring.wav"))
+    init(store: AlarmStore) {
+        self.store = store
+        super.init()
+        center.delegate = self
+        let action = UNNotificationAction(identifier: Self.snoozeAction, title: "稍后提醒", options: [])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Self.alarmCategory, actions: [action], intentIdentifiers: [])
+        ])
+    }
 
-            let identifier = "\(alarm.id.uuidString)-\(components.year ?? 0)-\(components.month ?? 0)-\(components.day ?? 0)"
-            let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-            items.append((fireDate: fireDate, request: request))
+    func authorize() async {
+        do {
+            _ = try await center.requestAuthorization(options: [.alert, .sound])
+        } catch {
+            hasFailures = true
         }
-        return items
+        refresh()
+    }
+
+    func refresh() {
+        needsRefresh = true
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            while needsRefresh {
+                needsRefresh = false
+                await reconcile()
+            }
+            isRefreshing = false
+        }
+    }
+
+    private func reconcile() async {
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .notDetermined: permission = .notDetermined
+        case .denied: permission = .denied
+        default:
+            permission = settings.soundSetting == .enabled && settings.alertSetting == .enabled ? .enabled : .quiet
+        }
+
+        let pending = await center.pendingNotificationRequests()
+        let schedule = AlarmSchedule(customDates: store.customDates)
+        let now = Date()
+        let alarms = store.alarms
+        let occurrences = schedule.occurrences(for: alarms, after: now)
+        let unrelatedCount = pending.filter { !Self.isManaged($0.identifier) }.count
+        let canSchedule = permission == .enabled || permission == .quiet
+        let activeSnoozes = (pending + pendingSnoozes).filter { request in
+            guard request.identifier.hasPrefix("snooze."),
+                  let alarm = currentAlarm(for: request.content),
+                  let date = Self.fireDate(request), date > now else { return false }
+            let originalTime = request.content.userInfo["originalTime"] as? Double ?? 0
+            return schedule.decision(for: alarm, on: Date(timeIntervalSince1970: originalTime)).rings
+        }.sorted { (Self.fireDate($0) ?? .distantFuture) < (Self.fireDate($1) ?? .distantFuture) }
+        pendingSnoozes.removeAll()
+
+        let uniqueSnoozes = activeSnoozes.reduce(into: [String: UNNotificationRequest]()) {
+            $0[$1.identifier] = $1
+        }.values.sorted { (Self.fireDate($0) ?? .distantFuture, $0.identifier) < (Self.fireDate($1) ?? .distantFuture, $1.identifier) }
+        let capacity = canSchedule ? max(0, AlarmSchedule.limit - unrelatedCount) : 0
+        let snoozes = Array(uniqueSnoozes.prefix(capacity))
+        let scheduledOccurrences = occurrences.prefix(capacity - snoozes.count)
+        let requests = snoozes + scheduledOccurrences.map(makeRequest)
+        let existing = Dictionary(uniqueKeysWithValues: pending.map { ($0.identifier, $0) })
+        let ids = Set(requests.map(\.identifier))
+        let obsolete = pending.map(\.identifier).filter { Self.isManaged($0) && !ids.contains($0) }
+        center.removePendingNotificationRequests(withIdentifiers: obsolete)
+
+        var failed = false
+        for request in requests {
+            if let previous = existing[request.identifier],
+               (previous.content.userInfo as NSDictionary).isEqual(to: request.content.userInfo),
+               previous.content.body == request.content.body,
+               Self.fireDate(previous) == Self.fireDate(request) {
+                continue
+            }
+            do {
+                try await center.add(request)
+            } catch {
+                if existing[request.identifier] != nil {
+                    center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
+                }
+                failed = true
+            }
+        }
+
+        let accepted = await center.pendingNotificationRequests().filter { ids.contains($0.identifier) }
+        scheduledIDs = Set(accepted.map(\.identifier))
+        scheduledCount = accepted.count
+        scheduledThrough = accepted.compactMap(Self.fireDate).max()
+        snoozed = accepted.compactMap { request in
+            guard request.identifier.hasPrefix("snooze."), let alarm = currentAlarm(for: request.content),
+                  let date = Self.fireDate(request) else { return nil }
+            return AlarmOccurrence(alarm: alarm, date: date, reason: "稍后提醒", requestID: request.identifier)
+        }
+        hasFailures = failed || (canSchedule && accepted.count < requests.count)
+    }
+
+    private func makeRequest(_ item: AlarmOccurrence) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = item.alarm.title
+        content.body = item.reason
+        content.threadIdentifier = item.alarm.id.uuidString
+        content.sound = switch item.alarm.sound {
+        case .morning: UNNotificationSound(named: UNNotificationSoundName("alarm_ring.wav"))
+        case .system: .default
+        case .silent: nil
+        }
+        if item.alarm.snoozeEnabled { content.categoryIdentifier = Self.alarmCategory }
+        content.userInfo = [
+            "alarmID": item.alarm.id.uuidString,
+            "profile": Self.profile(item.alarm),
+            "originalTime": item.date.timeIntervalSince1970
+        ]
+        return Self.request(id: item.id, content: content, date: item.date)
+    }
+
+    private func currentAlarm(for content: UNNotificationContent) -> AlarmModel? {
+        guard let id = content.userInfo["alarmID"] as? String else { return nil }
+        return store.alarms.first {
+            $0.id.uuidString == id && $0.isEnabled && Self.profile($0) == content.userInfo["profile"] as? String
+        }
+    }
+
+    private static func profile(_ alarm: AlarmModel) -> String {
+        [alarm.displayTime, alarm.repeatMode.rawValue, alarm.sound.rawValue,
+         String(alarm.snoozeEnabled), String(alarm.snoozeDuration), alarm.title].joined(separator: "|")
+    }
+
+    private static func request(id: String, content: UNNotificationContent, date: Date) -> UNNotificationRequest {
+        var components = chinaCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        components.timeZone = chinaCalendar.timeZone
+        components.calendar = chinaCalendar
+        return UNNotificationRequest(identifier: id, content: content,
+                                     trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
+    }
+
+    private static func fireDate(_ request: UNNotificationRequest) -> Date? {
+        (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+    }
+
+    private static func isManaged(_ id: String) -> Bool {
+        if id.hasPrefix("alarm.") || id.hasPrefix("snooze.") { return true }
+        // IDs from the previous release started with the UUID and a date suffix.
+        return id.count > 36 && UUID(uuidString: String(id.prefix(36))) != nil
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        await refresh()
+        return [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        let action = response.actionIdentifier
+        let request = response.notification.request
+        await handleResponse(action, request: request)
+    }
+
+    private func handleResponse(_ action: String, request: UNNotificationRequest) {
+        guard action == Self.snoozeAction, let alarm = currentAlarm(for: request.content), alarm.snoozeEnabled,
+              let content = request.content.mutableCopy() as? UNMutableNotificationContent,
+              let originalTime = content.userInfo["originalTime"] as? Double else { return }
+        let date = Date().addingTimeInterval(Double(alarm.snoozeDuration) * 60)
+        let id = "snooze.\(alarm.id.uuidString).\(Int(originalTime))"
+        content.body = "稍后提醒 · \(alarm.snoozeDuration) 分钟"
+        pendingSnoozes.append(Self.request(id: id, content: content, date: date))
+        refresh()
     }
 }

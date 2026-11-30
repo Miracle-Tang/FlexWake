@@ -1,26 +1,33 @@
-import SwiftUI
-import Combine
+import Foundation
 
-struct HolidayRule: Identifiable, Hashable {
-    let id = UUID()
-    let date: Date
-    let kind: DayKind
-    let note: String
-}
+let chinaCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .gmt
+    calendar.locale = Locale(identifier: "zh_CN")
+    calendar.firstWeekday = 2
+    return calendar
+}()
 
-enum DayKind: String {
-    case officialHoliday = "法定放假"
-    case makeupWorkday = "调休补班"
-    case normalWorkday = "常规工作日"
-    case normalWeekend = "常规双休日"
+enum ChinaDate {
+    static let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+    static let day = format("M月d日 EEEE")
+    static let full = format("yyyy年M月d日")
+    static let month = format("yyyy年M月")
+    static let time = format("HH:mm")
+    static let short = format("M月d日")
+    static let key = format("yyyy-MM-dd")
 
-    var tint: Color {
-        switch self {
-        case .officialHoliday: return Color(red: 255/255, green: 90/255, blue: 95/255)     // 柔和珊瑚红
-        case .makeupWorkday: return Color(red: 0/255, green: 168/255, blue: 204/255)       // 高雅湖蓝色
-        case .normalWorkday: return Color(red: 76/255, green: 185/255, blue: 143/255)      // 翠绿色
-        case .normalWeekend: return Color(red: 142/255, green: 147/255, blue: 160/255)     // 烟灰色
-        }
+    private static func format(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = chinaCalendar
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = chinaCalendar.timeZone
+        formatter.dateFormat = pattern
+        return formatter
+    }
+
+    static func weekday(_ date: Date) -> String {
+        weekdays[(chinaCalendar.component(.weekday, from: date) + 5) % 7]
     }
 }
 
@@ -28,21 +35,10 @@ enum CustomDateKind: String, CaseIterable, Identifiable, Codable {
     case holiday = "自定义放假"
     case workday = "自定义补班"
 
-    var id: String { rawValue }
-
-    var tint: Color {
-        switch self {
-        case .holiday: return Color(red: 255/255, green: 90/255, blue: 95/255)
-        case .workday: return Color(red: 0/255, green: 168/255, blue: 204/255)
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .holiday: return "calendar.badge.minus"
-        case .workday: return "calendar.badge.plus"
-        }
-    }
+    var id: Self { self }
+    var label: String { self == .holiday ? "放假" : "补班" }
+    var mark: String { self == .holiday ? "休" : "班" }
+    var icon: String { self == .holiday ? "moon.zzz" : "briefcase" }
 }
 
 struct CustomDateItem: Identifiable, Hashable, Codable {
@@ -57,95 +53,72 @@ struct AlarmModel: Identifiable, Hashable, Codable {
         case fiveHalfDaysTiaoxiu = "5.5天 + 智能调休"
         case sixDaysTiaoxiu = "6天 + 智能调休"
         case everyday = "每天"
-        var id: String { rawValue }
+
+        var id: Self { self }
+
+        var label: String {
+            switch self {
+            case .fiveDaysTiaoxiu: "双休 · 5 天"
+            case .fiveHalfDaysTiaoxiu: "周六半天 · 5.5 天"
+            case .sixDaysTiaoxiu: "单休 · 6 天"
+            case .everyday: "每天 · 智能调休"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .fiveDaysTiaoxiu: "周一至周五，跟随调休"
+            case .fiveHalfDaysTiaoxiu: "周一至周六，周六半天也响铃"
+            case .sixDaysTiaoxiu: "周一至周六，跟随调休"
+            case .everyday: "周一至周日，跟随调休"
+            }
+        }
+    }
+
+    enum Sound: String, CaseIterable, Identifiable {
+        case morning = "晨光"
+        case system = "系统提示音"
+        case silent = "静音"
+
+        var id: Self { self }
+
+        var detail: String {
+            switch self {
+            case .morning: "内置 29 秒铃声"
+            case .system: "使用 iOS 通知提示音"
+            case .silent: "仅显示通知"
+            }
+        }
     }
 
     var id = UUID()
-    var hour: Int
-    var minute: Int
-    var isEnabled: Bool
-    var repeatMode: RepeatMode
-    var title: String = "起床闹钟"
-    var snoozeEnabled: Bool = true
-    var snoozeDuration: Int = 9
-    var soundName: String = "晨光"
-    var vibrationEnabled: Bool = true
-
+    var hour = 6
+    var minute = 55
+    var isEnabled = true
+    var repeatMode: RepeatMode = .fiveHalfDaysTiaoxiu
+    var title = "起床闹钟"
+    var snoozeEnabled = true
+    var snoozeDuration = 9
+    var soundName = Sound.morning.rawValue
+    var sound: Sound { Sound(rawValue: soundName) ?? .morning }
     var displayTime: String { String(format: "%02d:%02d", hour, minute) }
 
     enum CodingKeys: String, CodingKey {
-        case id, hour, minute, isEnabled, repeatMode, title
-        case snoozeEnabled, snoozeDuration, soundName, vibrationEnabled
+        case id, hour, minute, isEnabled, repeatMode, title, snoozeEnabled, snoozeDuration, soundName
     }
 
-    init(id: UUID = UUID(), hour: Int, minute: Int, isEnabled: Bool, repeatMode: RepeatMode, title: String = "起床闹钟", snoozeEnabled: Bool = true, snoozeDuration: Int = 9, soundName: String = "晨光", vibrationEnabled: Bool = true) {
-        self.id = id
-        self.hour = hour
-        self.minute = minute
-        self.isEnabled = isEnabled
-        self.repeatMode = repeatMode
-        self.title = title
-        self.snoozeEnabled = snoozeEnabled
-        self.snoozeDuration = snoozeDuration
-        self.soundName = soundName
-        self.vibrationEnabled = vibrationEnabled
-    }
+    init() {}
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        hour = try container.decode(Int.self, forKey: .hour)
-        minute = try container.decode(Int.self, forKey: .minute)
-        isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
-        repeatMode = try container.decode(RepeatMode.self, forKey: .repeatMode)
-        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "起床闹钟"
-        snoozeEnabled = try container.decodeIfPresent(Bool.self, forKey: .snoozeEnabled) ?? true
-        snoozeDuration = try container.decodeIfPresent(Int.self, forKey: .snoozeDuration) ?? 9
-        soundName = try container.decodeIfPresent(String.self, forKey: .soundName) ?? "晨光"
-        vibrationEnabled = try container.decodeIfPresent(Bool.self, forKey: .vibrationEnabled) ?? true
-    }
-
-    func shouldRing(on date: Date, customDates: [CustomDateItem] = []) -> Bool {
-        guard isEnabled else { return false }
-        
-        // 1. Check custom overrides
-        let calendar = chinaCalendar()
-        if let custom = customDates.first(where: { calendar.isDate($0.date, inSameDayAs: date) }) {
-            return custom.kind == .workday
-        }
-        
-        // 2. Check preset official holiday/makeup status
-        let presetType = HolidayManager.shared.checkDayType(date: date, customDates: [])
-        if presetType == .officialHoliday {
-            return false // Skip official holiday
-        }
-        if presetType == .makeupWorkday {
-            return true // Ring on makeup workday
-        }
-        
-        // 3. Regular week-based schedule
-        let weekday = calendar.component(.weekday, from: date)
-        switch repeatMode {
-        case .everyday:
-            return true
-        case .fiveDaysTiaoxiu:
-            return weekday >= 2 && weekday <= 6 // Mon-Fri
-        case .fiveHalfDaysTiaoxiu, .sixDaysTiaoxiu:
-            return weekday != 1 // Mon-Sat
-        }
-    }
-
-    func reason(on date: Date, customDates: [CustomDateItem] = []) -> String {
-        guard isEnabled else { return "已关闭" }
-        let dayType = HolidayManager.shared.checkDayType(date: date, customDates: customDates)
-        let ring = shouldRing(on: date, customDates: customDates)
-        switch (dayType, ring) {
-        case (.officialHoliday, false): return "已自动跳过节假日"
-        case (.makeupWorkday, true): return "调休补班，已唤醒"
-        case (.normalWorkday, true): return "正常工作日，会响铃"
-        case (.normalWeekend, false): return "常规周末，不响铃"
-        case (.normalWeekend, true): return "工作日（含周六），会响铃"
-        default: return ring ? "会响铃" : "不会响铃"
-        }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        hour = min(23, max(0, try values.decode(Int.self, forKey: .hour)))
+        minute = min(59, max(0, try values.decode(Int.self, forKey: .minute)))
+        isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
+        repeatMode = try values.decode(RepeatMode.self, forKey: .repeatMode)
+        title = try values.decodeIfPresent(String.self, forKey: .title) ?? "起床闹钟"
+        snoozeEnabled = try values.decodeIfPresent(Bool.self, forKey: .snoozeEnabled) ?? true
+        snoozeDuration = min(30, max(1, try values.decodeIfPresent(Int.self, forKey: .snoozeDuration) ?? 9))
+        soundName = try values.decodeIfPresent(String.self, forKey: .soundName) ?? Sound.morning.rawValue
     }
 }
